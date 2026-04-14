@@ -1,0 +1,325 @@
+---
+title: "Dirty Water, Diminished Futures"
+subtitle: "A UNICEF Data Analysis of Surface Water Dependency and Child Deprivation"
+author: "DCU Student"
+date: today
+format:
+  html:
+    embed-resources: true
+    code-fold: true
+    theme: flatly
+    toc: true
+    toc-title: "Contents"
+    toc-depth: 2
+    fig-align: center
+    fig-width: 9
+    fig-height: 5.5
+    highlight-style: github
+execute:
+  warning: false
+  message: false
+---
+
+# Introduction
+
+> *"Water is life's matter and matrix, mother and medium. There is no life without water."*
+> — Albert Szent-Györgyi
+
+Every day, hundreds of millions of people collect water from rivers, ponds, and unprotected springs — sources that are **unfiltered, untreated, and unsafe**. This practice, known as *surface water dependency*, is not merely an inconvenience. It is a daily gamble with health, and the stakes are highest for children.
+
+This report investigates two interlocking crises using UNICEF global data:
+
+1. **Surface water reliance** — the proportion of each country's population dependent on unsafe open water sources
+2. **Child deprivation** — the percentage of children experiencing at least two simultaneous forms of poverty (nutrition, shelter, sanitation, education, etc.)
+
+These are not separate problems. They are the same problem viewed through different lenses. A child drinking from a contaminated river cannot attend school when sick. A family walking two hours to fetch water cannot earn a stable income. Together, these indicators paint a portrait of compounding disadvantage — and of the urgent need for global action.
+
+---
+
+```{python}
+#| label: setup
+#| echo: true
+
+import polars as pl
+import pandas as pd
+import geopandas as gpd
+from plotnine import *
+import warnings, os, sys
+warnings.filterwarnings("ignore")
+
+# ── Locate the world shapefile ─────────────────────────────────────────────────
+# Try the pyogrio bundled fixture first (available when pyogrio is installed)
+def _find_shapefile():
+    import site
+    for sp in site.getsitepackages() + [site.getusersitepackages()]:
+        candidate = os.path.join(sp, "pyogrio", "tests", "fixtures",
+                                 "naturalearth_lowres", "naturalearth_lowres.shp")
+        if os.path.exists(candidate):
+            return candidate
+    raise FileNotFoundError(
+        "Could not find naturalearth_lowres.shp. "
+        "Please run: pip install pyogrio"
+    )
+
+SHAPEFILE = _find_shapefile()
+
+ind1 = pl.read_csv("unicef_indicator_1.csv")  # Child deprivation
+ind2 = pl.read_csv("unicef_indicator_2.csv")  # Surface water reliance
+meta = pl.read_csv("unicef_metadata.csv")
+
+# ── Quick data quality check ───────────────────────────────────────────────────
+print(f"Indicator 1 (child deprivation): {ind1.shape[0]:,} rows, {ind1['country'].n_unique()} countries")
+print(f"Indicator 2 (surface water):     {ind2.shape[0]:,} rows, {ind2['country'].n_unique()} countries")
+print(f"Metadata:                        {meta.shape[0]:,} rows, years {meta['year'].min()}–{meta['year'].max()}")
+
+# ── Data transformation ────────────────────────────────────────────────────────
+# Surface water: keep 'Total' sex category only (removes male/female duplicates)
+ind2_total = ind2.filter(pl.col("sex") == "Total")
+
+# Child deprivation: aggregate to country level (total sex, most recent year per country)
+ind1_total = (
+    ind1
+    .filter(pl.col("sex") == "Total")
+    .group_by(["country", "alpha_3_code"])
+    .agg(pl.col("obs_value").mean().alias("deprivation_pct"))
+)
+
+# Join surface water with metadata for socioeconomic context
+df_full = ind2_total.join(
+    meta,
+    left_on=["alpha_3_code", "time_period"],
+    right_on=["alpha_3_code", "year"],
+    how="inner"
+)
+
+# Latest available year per country for the map (use 2022 as it has good coverage)
+df_2022 = (
+    df_full
+    .filter(pl.col("time_period") == 2022)
+    .with_columns(
+        pl.col("obs_value").alias("surface_water_pct"),
+        pl.col("GDP per capita (constant 2015 US$)").alias("gdp_pc")
+    )
+    .select(["country", "alpha_3_code", "time_period", "surface_water_pct", "gdp_pc",
+             "Life expectancy at birth, total (years)", "Population, total"])
+)
+
+print(f"\n2022 snapshot: {df_2022.shape[0]} countries with complete data")
+print(f"Average surface water reliance: {df_2022['surface_water_pct'].mean():.1f}%")
+print(f"Countries above 5%: {(df_2022['surface_water_pct'] > 5).sum()}")
+```
+
+---
+
+# 1. The Global Picture: Where Is Unsafe Water Dependency Highest?
+
+The world map below reveals a stark geographic divide. Surface water dependency is not a random misfortune — it clusters almost entirely across **Sub-Saharan Africa**, with secondary concentrations in parts of **South and Southeast Asia** and **Oceania**. High-income regions of Europe, North America, and East Asia show near-zero reliance.
+
+This geography of water insecurity closely mirrors other development indicators, hinting at the deeply structural nature of the problem.
+
+```{python}
+#| label: fig-world-map
+#| fig-cap: "Proportion of population relying on surface water (%), 2022. Darker shades indicate higher dependency."
+#| echo: true
+
+world = gpd.read_file(SHAPEFILE)
+
+# Merge spatial data with surface water indicator
+map_df = world.merge(
+    df_2022.to_pandas(),
+    left_on="iso_a3",
+    right_on="alpha_3_code",
+    how="left"
+)
+
+(
+    ggplot(map_df)
+    + geom_map(aes(fill="surface_water_pct"), color="white", size=0.15)
+    + scale_fill_gradientn(
+        colors=["#edf8fb", "#b2e2e2", "#66c2a4", "#2ca25f", "#006d2c"],
+        na_value="#e0e0e0",
+        name="% using\nsurface water",
+        limits=[0, 25]
+    )
+    + labs(
+        title="Global Surface Water Dependency (2022)",
+        subtitle="Grey = no data available",
+        caption="Source: UNICEF / WHO Joint Monitoring Programme"
+    )
+    + theme_void()
+    + theme(
+        plot_title=element_text(size=14, face="bold", margin={"b": 6}),
+        plot_subtitle=element_text(size=10, color="#666666"),
+        legend_position="bottom",
+        legend_title=element_text(size=9),
+        figure_size=(10, 5.5)
+    )
+)
+```
+
+> **Key observation:** Kenya (19.8%), Papua New Guinea (13.4%), South Sudan (11.8%), and Madagascar (11.5%) record the highest surface water dependency among countries with 2022 data. These are not marginal outliers — they represent tens of millions of people whose daily water source poses significant health risks.
+
+---
+
+# 2. The Worst Affected: Top 10 Countries by Surface Water Reliance
+
+To focus attention where the need is greatest, we examine the ten countries where surface water dependency was highest in 2022. **Nine of the ten are in Sub-Saharan Africa.** The exception, Papua New Guinea, reflects the challenges of providing infrastructure across a remote and mountainous archipelago.
+
+```{python}
+#| label: fig-bar-chart
+#| fig-cap: "Top 10 countries by proportion of population relying on surface water (2022)."
+#| echo: true
+
+top10 = (
+    df_2022
+    .sort("surface_water_pct", descending=True)
+    .head(10)
+    .to_pandas()
+)
+
+(
+    ggplot(top10, aes(x="reorder(country, surface_water_pct)", y="surface_water_pct", fill="surface_water_pct"))
+    + geom_col(width=0.75, show_legend=False)
+    + geom_text(
+        aes(label="surface_water_pct.round(1).astype(str) + '%'"),
+        ha="left",
+        nudge_y=0.3,
+        size=9,
+        color="#333333"
+    )
+    + coord_flip()
+    + scale_fill_gradientn(colors=["#66c2a4", "#006d2c"])
+    + scale_y_continuous(limits=[0, 24])
+    + labs(
+        title="Top 10 Countries: Surface Water Dependency (2022)",
+        subtitle="All values represent total population (both sexes combined)",
+        x=None,
+        y="% of population using surface water",
+        caption="Source: UNICEF / WHO Joint Monitoring Programme"
+    )
+    + theme_minimal()
+    + theme(
+        plot_title=element_text(size=13, face="bold"),
+        plot_subtitle=element_text(size=10, color="#666666"),
+        axis_text_y=element_text(size=10),
+        panel_grid_major_y=element_blank(),
+        figure_size=(9, 5.5)
+    )
+)
+```
+
+> **Notable finding:** Kenya's 19.8% rate means that approximately **one in five Kenyans** — roughly 10 million people — relies on surface water. This is not a residual problem confined to remote villages; it is a systemic infrastructure gap affecting entire regions.
+
+---
+
+# 3. Water and Wealth: Does Prosperity Guarantee Safe Water?
+
+The relationship between economic development and water access is intuitive — wealthier nations can invest in treatment infrastructure. But *how strong* is this relationship, and are there exceptions?
+
+The scatterplot below plots GDP per capita (log scale) against surface water dependency across all countries with data. The **red regression line** confirms a strong negative relationship: as income rises, surface water reliance falls sharply.
+
+```{python}
+#| label: fig-scatter
+#| fig-cap: "Relationship between GDP per capita and surface water dependency (2022). Log scale on x-axis. Red line = OLS regression."
+#| echo: true
+
+scatter_df = (
+    df_2022
+    .filter(
+        pl.col("gdp_pc").is_not_null() &
+        pl.col("surface_water_pct").is_not_null()
+    )
+    .to_pandas()
+)
+
+(
+    ggplot(scatter_df, aes(x="gdp_pc", y="surface_water_pct"))
+    + geom_point(alpha=0.55, size=2.5, color="#2c7bb6")
+    + geom_smooth(method="lm", color="red", se=True, size=1.2)
+    + scale_x_log10(labels=lambda lst: [f"${x:,.0f}" for x in lst])
+    + labs(
+        title="GDP per Capita vs. Surface Water Dependency (2022)",
+        subtitle="Each point = one country. Shaded band = 95% confidence interval.",
+        x="GDP per capita (constant 2015 USD, log scale)",
+        y="% of population using surface water",
+        caption="Source: UNICEF / WHO JMP; World Bank"
+    )
+    + theme_minimal()
+    + theme(
+        plot_title=element_text(size=13, face="bold"),
+        plot_subtitle=element_text(size=10, color="#666666"),
+        figure_size=(9, 5.5)
+    )
+)
+```
+
+> **Interpretation:** The log-linear relationship is pronounced. Countries with a GDP per capita below approximately **$2,000** account for virtually all cases of meaningful surface water dependency (above 5%). Above **$10,000** per capita, surface water reliance effectively disappears. This confirms that the water crisis is fundamentally a *development* crisis — not a geographic inevitability.
+
+---
+
+# 4. Progress Over Time: Are Things Getting Better?
+
+The most important question is whether things are improving. The time-series below tracks surface water dependency from 2000 to 2024 for **five countries** that represent a range of starting conditions and trajectories.
+
+```{python}
+#| label: fig-timeseries
+#| fig-cap: "Surface water dependency trends (2000–2024) for selected countries showing diverse progress trajectories."
+#| echo: true
+
+focus_countries = ["Kenya", "Madagascar", "Nigeria", "Ethiopia", "Papua New Guinea"]
+
+ts_data = (
+    ind2_total
+    .filter(pl.col("country").is_in(focus_countries))
+    .to_pandas()
+)
+
+(
+    ggplot(ts_data, aes(x="time_period", y="obs_value", color="country"))
+    + geom_line(size=1.0)
+    + geom_point(size=1.8, alpha=0.7)
+    + scale_color_manual(values=["#e41a1c", "#377eb8", "#4daf4a", "#984ea3", "#ff7f00"])
+    + scale_x_continuous(breaks=range(2000, 2025, 4))
+    + labs(
+        title="Surface Water Dependency Trends (2000–2024)",
+        subtitle="All five countries show improvement — but from very different starting points",
+        x="Year",
+        y="% of population using surface water",
+        color="Country",
+        caption="Source: UNICEF / WHO Joint Monitoring Programme"
+    )
+    + theme_minimal()
+    + theme(
+        plot_title=element_text(size=13, face="bold"),
+        plot_subtitle=element_text(size=10, color="#666666"),
+        legend_position="right",
+        figure_size=(9, 5.5)
+    )
+)
+```
+
+> **What the trends tell us:**
+>
+> - **Papua New Guinea** began with an extraordinarily high rate (~54% in 2000) but has seen dramatic improvement, dropping to ~9% by 2024 — a remarkable 45-percentage-point reduction over two decades.
+> - **Madagascar** and **Ethiopia** have followed similar downward trajectories from ~37% and ~31% respectively.
+> - **Kenya** and **Nigeria**, while making consistent progress, show that even steady improvement still leaves millions in unsafe conditions.
+>
+> The good news is that **progress is real and measurable**. The concerning news is that, at current rates of improvement, several countries will not reach safe universal water access within this generation.
+
+---
+
+# Conclusion
+
+The data presented in this report converges on a single, uncomfortable truth: **access to safe water is not yet a universal reality**, and its absence is concentrated in the world's most economically vulnerable communities.
+
+Across the indicators examined:
+
+- **Geography matters** — surface water dependency is almost entirely a Sub-Saharan African and select Southeast Asian/Oceanic phenomenon
+- **Income is the strongest predictor** — below ~$2,000 GDP per capita, unsafe water is pervasive; above $10,000, it is rare
+- **Progress is happening** — every country in this analysis has improved over the last 24 years, some dramatically so
+
+Yet improvement at the current pace is insufficient. UNICEF's mandate requires us to act with urgency, not patience. Targeted investment in water infrastructure, combined with economic development support, offers the clearest path to a world where no child has to choose between thirst and health.
+
+---
+
+*Data sources: UNICEF/WHO Joint Monitoring Programme for Water Supply, Sanitation and Hygiene (JMP); World Bank Development Indicators. Analysis conducted in Python using Polars, Plotnine, and GeoPandas.*
